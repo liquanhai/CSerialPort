@@ -2,4 +2,32 @@
 
 include("${CMAKE_CURRENT_LIST_DIR}/CSerialPortTargets.cmake")
 
+# ALIAS 目标不会随 install(EXPORT) 导出，这里补一个同名的默认目标，
+# 使下游既可以用 CSerialPort::CSerialPort，也可以显式指定 static/shared。
+if(TARGET CSerialPort::CSerialPort)
+    # 已存在（例如通过 add_subdirectory 引入），无需处理
+elseif(TARGET CSerialPort::@CSERIALPORT_DEFAULT_LIBRARY@)
+    add_library(CSerialPort::CSerialPort INTERFACE IMPORTED)
+    set_target_properties(CSerialPort::CSerialPort PROPERTIES
+        INTERFACE_LINK_LIBRARIES "CSerialPort::@CSERIALPORT_DEFAULT_LIBRARY@"
+    )
+endif()
+
+# 兼容 3.0.0 时代未加命名空间的目标名
+foreach(_csp_target cserialport_static cserialport_shared)
+    if(TARGET ${_csp_target} AND NOT TARGET CSerialPort::${_csp_target})
+        add_library(CSerialPort::${_csp_target} ALIAS ${_csp_target})
+    endif()
+endforeach()
+
+set(CSerialPort_VERSION "@PROJECT_VERSION@")
+set(CSerialPort_INCLUDE_DIR "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@")
+set(CSerialPort_INCLUDE_DIRS "${CSerialPort_INCLUDE_DIR}")
+set(CSerialPort_LIBRARIES CSerialPort::@CSERIALPORT_DEFAULT_LIBRARY@)
+
+# 供旧代码使用的变量形式
+set(CSERIALPORT_FOUND TRUE)
+set(CSERIALPORT_VERSION "${CSerialPort_VERSION}")
+set(CSERIALPORT_INCLUDE_DIRS "${CSerialPort_INCLUDE_DIR}")
+
 check_required_components(CSerialPort)

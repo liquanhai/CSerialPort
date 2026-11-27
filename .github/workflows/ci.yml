@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows / MSVC 2022 (x64)
+            os: windows-2022
+            generator: "Visual Studio 17 2022"
+            arch: "-A x64"
+            build_type: Release
+          - name: Windows / MinGW-w64 (gcc)
+            os: windows-2022
+            generator: "MinGW Makefiles"
+            arch: ""
+            build_type: Release
+          - name: Ubuntu / GCC
+            os: ubuntu-24.04
+            generator: "Unix Makefiles"
+            arch: ""
+            build_type: Release
+            cxx: g++
+          - name: Ubuntu / Clang
+            os: ubuntu-24.04
+            generator: "Unix Makefiles"
+            arch: ""
+            build_type: Release
+            cxx: clang++
+          - name: macOS / AppleClang
+            os: macos-14
+            generator: "Unix Makefiles"
+            arch: ""
+            build_type: Release
+            cxx: clang++
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+
+      - name: Configure (Windows / MinGW)
+        if: matrix.generator == 'MinGW Makefiles'
+        shell: pwsh
+        run: |
+          cmake -S . -B build `
+            -G "${{ matrix.generator }}" `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
+            -DCSERIALPORT_BUILD_TESTS=ON `
+            -DCSERIALPORT_BUILD_EXAMPLES=ON `
+            -DCMAKE_CXX_FLAGS="-Werror"
+
+      - name: Configure (Unix / MSVC)
+        if: matrix.generator != 'MinGW Makefiles'
+        shell: bash
+        env:
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build \
+            -G "${{ matrix.generator }}" ${{ matrix.arch }} \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCSERIALPORT_BUILD_TESTS=ON \
+            -DCSERIALPORT_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+
+      - name: Run unit tests
+        working-directory: build
+        run: ctest --output-on-failure -C ${{ matrix.build_type }} -LE manual
+
+      - name: Run hardware tests (Linux pty loopback)
+        if: runner.os == 'Linux'
+        run: bash scripts/run_pty_loopback.sh build
+
+      - name: Install and consume via find_package (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cmake --install build --prefix "$PWD/prefix"
+          mkdir -p consumer && cd consumer
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.14)
+          project(consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(CSerialPort CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE CSerialPort::CSerialPort)
+          EOF
+          cat > main.cpp <<'EOF'
+          #include <SerialPort.h>
+          #include <iostream>
+          int main() {
+              std::cout << "CSerialPort " << csp::SerialPort::version() << "\n";
+              return csp::SerialPort::version().empty() ? 1 : 0;
+          }
+          EOF
+          cmake -S . -B build -DCMAKE_PREFIX_PATH="$PWD/../prefix"
+          cmake --build build --parallel
+          ./build/consumer

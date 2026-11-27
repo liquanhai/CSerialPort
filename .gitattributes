@@ -20,3 +20,6 @@
 *.PDF	 diff=astextplain
 *.rtf	 diff=astextplain
 *.RTF	 diff=astextplain
+
+# Shell scripts must keep LF so shebangs work inside Linux CI/containers
+*.sh text eol=lf

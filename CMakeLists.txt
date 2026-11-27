@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.14)
 
 project(CSerialPort
-    VERSION 3.0.0
+    VERSION 3.1.0
     DESCRIPTION "Modern C++ Cross-Platform Serial Port Library"
     LANGUAGES CXX
 )
@@ -65,6 +65,11 @@ set(CSERIALPORT_HEADERS
 )
 
 # ============================================================================
+# 安装路径变量（需在 target_include_directories 之前引入）
+# ============================================================================
+include(GNUInstallDirs)
+
+# ============================================================================
 # 编译器警告
 # ============================================================================
 if(MSVC)
@@ -86,10 +91,12 @@ if(CSERIALPORT_BUILD_STATIC)
 
     target_compile_definitions(cserialport_static PUBLIC ${CSERIALPORT_PLATFORM_DEFS} CSERIALPORT_STATIC)
 
+    # 安装布局为 <prefix>/include/cserialport/SerialPort.h，
+    # INSTALL_INTERFACE 必须与之保持一致，否则下游找不到头文件
     target_include_directories(cserialport_static
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-            $<INSTALL_INTERFACE:include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cserialport>
     )
     
     # 平台特定链接库
@@ -99,12 +106,14 @@ if(CSERIALPORT_BUILD_STATIC)
         target_link_libraries(cserialport_static PUBLIC pthread)
     endif()
     
+    # EXPORT_NAME 决定安装后 find_package 暴露的名字：CSerialPort::static
     set_target_properties(cserialport_static PROPERTIES
         OUTPUT_NAME cserialport
+        EXPORT_NAME static
         ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
     )
-    
-    # 别名
+
+    # 构建树内别名
     add_library(CSerialPort::static ALIAS cserialport_static)
 endif()
 
@@ -119,7 +128,7 @@ if(CSERIALPORT_BUILD_SHARED)
     target_include_directories(cserialport_shared
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-            $<INSTALL_INTERFACE:include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/cserialport>
     )
     
     # 平台特定链接库
@@ -132,23 +141,32 @@ if(CSERIALPORT_BUILD_SHARED)
     
     set_target_properties(cserialport_shared PROPERTIES
         OUTPUT_NAME cserialport
+        EXPORT_NAME shared
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
     )
-    
-    # 别名
+
+    # 构建树内别名
     add_library(CSerialPort::shared ALIAS cserialport_shared)
 endif()
 
 # ============================================================================
 # 默认库别名
 # ============================================================================
+# 注意: ALIAS 目标不会被 install(EXPORT) 导出，因此安装后由
+# cmake/CSerialPortConfig.cmake.in 创建同名的 INTERFACE IMPORTED 目标。
+set(CSERIALPORT_DEFAULT_TARGET "")
 if(CSERIALPORT_BUILD_STATIC)
     add_library(CSerialPort::CSerialPort ALIAS cserialport_static)
+    set(CSERIALPORT_DEFAULT_TARGET "static")
 elseif(CSERIALPORT_BUILD_SHARED)
     add_library(CSerialPort::CSerialPort ALIAS cserialport_shared)
+    set(CSERIALPORT_DEFAULT_TARGET "shared")
+else()
+    message(FATAL_ERROR "CSerialPort: at least one of CSERIALPORT_BUILD_STATIC / "
+                        "CSERIALPORT_BUILD_SHARED must be ON")
 endif()
 
 # ============================================================================
@@ -186,29 +204,40 @@ endif()
 if(CSERIALPORT_BUILD_TESTS)
     enable_testing()
 
-    # 单元测试
+    # 单元测试（纯逻辑，无需真实硬件）
     add_executable(test_serialport tests/test_serialport.cpp)
     target_link_libraries(test_serialport PRIVATE CSerialPort::CSerialPort)
     set_target_properties(test_serialport PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin/tests
     )
 
-    # 添加测试
     add_test(NAME SerialPortTests COMMAND test_serialport)
+
+    # 实机/回环测试：需要真实串口，默认不参与 ctest 全量运行
+    add_executable(test_loopback tests/test_loopback.cpp)
+    target_link_libraries(test_loopback PRIVATE CSerialPort::CSerialPort)
+    set_target_properties(test_loopback PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin/tests
+    )
+
+    add_test(NAME SerialPortLoopback COMMAND test_loopback)
+    set_tests_properties(SerialPortLoopback PROPERTIES
+        LABELS "manual"
+        TIMEOUT 120
+    )
 
     # 自定义测试目标
     add_custom_target(run_tests
-        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
-        DEPENDS test_serialport
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -LE manual
+        DEPENDS test_serialport test_loopback
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        COMMENT "Running unit tests..."
+        COMMENT "Running unit tests (manual hardware tests excluded)..."
     )
 endif()
 
 # ============================================================================
 # 安装
 # ============================================================================
-include(GNUInstallDirs)
 
 # 安装头文件
 install(FILES ${CSERIALPORT_HEADERS}
@@ -243,10 +272,14 @@ install(EXPORT CSerialPortTargets
 # 创建配置文件
 include(CMakePackageConfigHelpers)
 
+set(CSERIALPORT_DEFAULT_LIBRARY ${CSERIALPORT_DEFAULT_TARGET})
+message(STATUS "CSerialPort default target: CSerialPort::${CSERIALPORT_DEFAULT_LIBRARY}")
+
 configure_package_config_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/cmake/CSerialPortConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/CSerialPortConfig.cmake
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/CSerialPort
+    PATH_VARS CMAKE_INSTALL_INCLUDEDIR
 )
 
 write_basic_package_version_file(

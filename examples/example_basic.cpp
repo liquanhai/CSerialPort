@@ -119,16 +119,18 @@ int main(int argc, char* argv[]) {
     std::cout << "  停止位: " << static_cast<int>(config.stopBits) << std::endl;
     std::cout << "  校验位: " << static_cast<int>(config.parity) << std::endl;
 
-    // 显示控制线状态
+    // 显示控制线状态（一次系统调用读取全部控制线）
     std::cout << "\n控制线状态:" << std::endl;
-    auto cts = port.getCTS();
-    auto dsr = port.getDSR();
-    auto cd = port.getCD();
-    auto ri = port.getRI();
-    if (cts) std::cout << "  CTS: " << (cts.value() ? "高" : "低") << std::endl;
-    if (dsr) std::cout << "  DSR: " << (dsr.value() ? "高" : "低") << std::endl;
-    if (cd)  std::cout << "  CD:  " << (cd.value() ? "高" : "低") << std::endl;
-    if (ri)  std::cout << "  RI:  " << (ri.value() ? "高" : "低") << std::endl;
+    auto modem = port.modemStatus();
+    if (modem) {
+        const auto& lines = modem.value();
+        std::cout << "  CTS: " << (lines.cts ? "高" : "低") << std::endl;
+        std::cout << "  DSR: " << (lines.dsr ? "高" : "低") << std::endl;
+        std::cout << "  CD:  " << (lines.cd ? "高" : "低") << std::endl;
+        std::cout << "  RI:  " << (lines.ri ? "高" : "低") << std::endl;
+    } else {
+        std::cout << "  （当前设备不提供控制线状态: " << modem.errorMessage() << "）" << std::endl;
+    }
 
     // 发送数据
     std::string message = "Hello, Serial Port!\r\n";
@@ -138,12 +140,26 @@ int main(int argc, char* argv[]) {
 
     if (writeResult) {
         std::cout << "成功发送 " << writeResult.value() << " 字节" << std::endl;
+        // 等待数据真正从硬件发出，避免立即 close() 造成数据截断
+        auto drained = port.drain(csp::Duration(1000));
+        if (!drained) {
+            std::cerr << "等待发送完成失败: " << drained.errorMessage() << std::endl;
+        }
     } else {
         std::cerr << "发送失败: " << writeResult.errorMessage() << std::endl;
     }
 
-    // 接收数据
+    // 接收数据：先等待数据就绪，再读取，避免空轮询
     std::cout << "\n等待接收数据..." << std::endl;
+
+    auto ready = port.waitForData(csp::Duration(1000));
+    if (!ready) {
+        std::cerr << "等待数据失败: " << ready.errorMessage() << std::endl;
+    } else if (ready.value() == 0) {
+        std::cout << "1 秒内未检测到可读数据" << std::endl;
+    } else {
+        std::cout << "检测到 " << ready.value() << " 字节可读" << std::endl;
+    }
 
     auto readResult = port.read(100);
 
@@ -175,8 +191,13 @@ int main(int argc, char* argv[]) {
     std::cout << "  写入错误: " << stats.getWriteErrors() << std::endl;
 
     // 关闭串口（也可以让析构函数自动关闭）
-    port.close();
-    std::cout << "\n串口已关闭" << std::endl;
+    std::cout << "  运行时长: " << stats.getUptime().count() << " ms" << std::endl;
+
+    if (auto closed = port.close(); !closed) {
+        std::cerr << "关闭串口失败: " << closed.errorMessage() << std::endl;
+    } else {
+        std::cout << "\n串口已关闭" << std::endl;
+    }
 
     return 0;
 }

@@ -214,3 +214,8 @@ pip-log.txt
 #Mr Developer
 .mr.developer.cfg
 .claude/settings.local.json
+
+#############
+## Agent scratch (build probes, local verification)
+#############
+.box-agent-scratch/

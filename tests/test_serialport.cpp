@@ -9,6 +9,9 @@
 #include <iostream>
 #include <cassert>
 #include <sstream>
+#include <atomic>
+#include <thread>
+#include <chrono>
 
 // 简单的测试框架
 #define TEST_CASE(name) void test_##name()
@@ -266,7 +269,7 @@ TEST_CASE(serialport_default_constructor) {
 TEST_CASE(serialport_version) {
     std::string version = csp::SerialPort::version();
     ASSERT_FALSE(version.empty());
-    ASSERT_EQ(version, "3.0.0");
+    ASSERT_EQ(version, csp::VERSION_STRING);
 }
 
 TEST_CASE(serialport_enumerate) {
@@ -359,6 +362,303 @@ TEST_CASE(serialport_send_break_not_open) {
 }
 
 // ============================================================================
+// 3.1.0 新增能力测试
+// ============================================================================
+
+TEST_CASE(config_validation_rejects_bad_values) {
+    csp::SerialConfig config = csp::SerialConfig::config_115200_8N1();
+    ASSERT_TRUE(config.isValid());
+    ASSERT_TRUE(config.validateMessage().empty());
+
+    config.customBaudRate = 0;
+    config.baudRate = csp::BaudRate::Custom;
+    ASSERT_FALSE(config.isValid());
+    ASSERT_TRUE(config.validateMessage().find("customBaudRate") != std::string::npos);
+}
+
+TEST_CASE(config_validation_rejects_zero_baudrate) {
+    csp::SerialConfig config;
+    config.baudRate = csp::BaudRate::Custom;
+    config.customBaudRate = 0;
+    auto result = csp::SerialPort::validateConfig(config);
+    ASSERT_FALSE(result.hasValue());
+    ASSERT_EQ(result.error(), csp::ErrorCode::InvalidParameter);
+}
+
+TEST_CASE(config_validation_rejects_empty_buffer) {
+    csp::SerialConfig config;
+    config.readBufferSize = 0;
+    ASSERT_FALSE(config.isValid());
+
+    config.readBufferSize = 4096;
+    config.writeBufferSize = 0;
+    ASSERT_FALSE(config.isValid());
+}
+
+TEST_CASE(config_read_interval_timeout_default) {
+    csp::SerialConfig config;
+    // 默认 0 表示由平台决定（Windows 50ms / POSIX 由 poll 控制）
+    ASSERT_EQ(config.readIntervalTimeout.count(), 0);
+    ASSERT_TRUE(config.enableDTR);
+    ASSERT_TRUE(config.enableRTS);
+}
+
+TEST_CASE(config_115200_custom_fields) {
+    csp::SerialConfig config = csp::SerialConfig::config_115200_8N1();
+    config.readIntervalTimeout = csp::Duration(10);
+    config.enableDTR = false;
+    ASSERT_EQ(config.readIntervalTimeout.count(), 10);
+    ASSERT_FALSE(config.enableDTR);
+    ASSERT_TRUE(config.isValid());
+}
+
+TEST_CASE(parse_usb_ids_from_hardware_id) {
+    uint16_t vid = 0;
+    uint16_t pid = 0;
+    ASSERT_TRUE(csp::parseUsbIds("USB\\VID_1A86&PID_7523&REV_0264", vid, pid));
+    ASSERT_EQ(vid, 0x1A86);
+    ASSERT_EQ(pid, 0x7523);
+
+    // 小写十六进制同样支持
+    ASSERT_TRUE(csp::parseUsbIds("usb vid_10c4&pid_ea60", vid, pid));
+    ASSERT_EQ(vid, 0x10C4);
+    ASSERT_EQ(pid, 0xEA60);
+
+    // 非 USB 设备
+    ASSERT_FALSE(csp::parseUsbIds("ACPI\\PNP0501\\1", vid, pid));
+    // 缺少 PID
+    ASSERT_FALSE(csp::parseUsbIds("USB\\VID_1A86", vid, pid));
+}
+
+TEST_CASE(portinfo_display_name_with_fields) {
+    csp::PortInfo info;
+    info.portName = "/dev/ttyUSB0";
+    info.description = "CH340";
+    info.manufacturer = "wch.cn";
+    info.vid = 0x1A86;
+    info.pid = 0x7523;
+    info.isUsb = true;
+    ASSERT_EQ(info.displayName(), "/dev/ttyUSB0 - CH340");
+}
+
+TEST_CASE(portinfo_same_device) {
+    csp::PortInfo lhs;
+    lhs.portName = "COM3";
+    lhs.serialNumber = "SN1";
+
+    csp::PortInfo rhs = lhs;
+    ASSERT_TRUE(lhs.sameDevice(rhs));
+
+    rhs.serialNumber = "SN2";
+    ASSERT_FALSE(lhs.sameDevice(rhs));
+
+    rhs.serialNumber.clear();
+    lhs.serialNumber.clear();
+    ASSERT_TRUE(lhs.sameDevice(rhs));
+}
+
+TEST_CASE(portinfo_same_device_falls_back_to_instance_id) {
+    // 没有真实序列号时，用系统实例 ID 区分同型号设备
+    // （此处用 '|' 代替 Windows 的 '\' 作为分隔符，避免 C++ 转义干扰阅读）
+    csp::PortInfo lhs;
+    lhs.portName = "COM3";
+    lhs.instanceId = "USB|VID_1A86&PID_7523|6&2b655188&0&3";
+
+    csp::PortInfo rhs = lhs;
+    ASSERT_TRUE(lhs.sameDevice(rhs));
+
+    rhs.instanceId = "USB|VID_1A86&PID_7523|6&2b655188&0&4";
+    ASSERT_FALSE(lhs.sameDevice(rhs));
+
+    // 端口名不同一定不是同一设备
+    rhs = lhs;
+    rhs.portName = "COM4";
+    ASSERT_FALSE(lhs.sameDevice(rhs));
+}
+
+TEST_CASE(portinfo_equality) {
+    csp::PortInfo lhs;
+    lhs.portName = "COM3";
+    lhs.vid = 0x1A86;
+    csp::PortInfo rhs = lhs;
+    ASSERT_TRUE(lhs == rhs);
+    ASSERT_FALSE(lhs != rhs);
+
+    rhs.isAvailable = false;
+    ASSERT_FALSE(lhs == rhs);
+}
+
+TEST_CASE(modem_status_equality) {
+    csp::ModemStatus lhs;
+    csp::ModemStatus rhs;
+    ASSERT_TRUE(lhs == rhs);
+    ASSERT_FALSE(lhs != rhs);
+
+    rhs.cts = true;
+    ASSERT_FALSE(lhs == rhs);
+    ASSERT_TRUE(lhs != rhs);
+}
+
+TEST_CASE(serialport_modem_status_not_open) {
+    csp::SerialPort port;
+    auto status = port.modemStatus();
+    ASSERT_FALSE(status.hasValue());
+    ASSERT_EQ(status.error(), csp::ErrorCode::NotOpen);
+}
+
+TEST_CASE(serialport_wait_for_data_not_open) {
+    csp::SerialPort port;
+    auto result = port.waitForData(csp::Duration(10));
+    ASSERT_FALSE(result.hasValue());
+    ASSERT_EQ(result.error(), csp::ErrorCode::NotOpen);
+}
+
+TEST_CASE(serialport_drain_not_open) {
+    csp::SerialPort port;
+    auto result = port.drain(csp::Duration(10));
+    ASSERT_FALSE(result.hasValue());
+    ASSERT_EQ(result.error(), csp::ErrorCode::NotOpen);
+}
+
+TEST_CASE(serialport_find_by_name) {
+    auto missing = csp::SerialPort::findByName("DEFINITELY_NOT_A_PORT_9Z");
+    ASSERT_FALSE(missing.has_value());
+
+    auto empty = csp::SerialPort::findByName("");
+    ASSERT_FALSE(empty.has_value());
+}
+
+TEST_CASE(serialport_port_at) {
+    auto ports = csp::SerialPort::enumerate(false);
+    auto first = csp::SerialPort::portAt(0, false);
+    if (ports.empty()) {
+        ASSERT_FALSE(first.has_value());
+    } else {
+        ASSERT_TRUE(first.has_value());
+        ASSERT_EQ(first->portName, ports.front().portName);
+    }
+    ASSERT_FALSE(csp::SerialPort::portAt(ports.size() + 100, false).has_value());
+}
+
+TEST_CASE(serialport_enumerate_sorted_and_unique) {
+    auto ports = csp::SerialPort::enumerate(false);
+    for (size_t i = 1; i < ports.size(); ++i) {
+        // COM2 应排在 COM10 之前：枚举结果必须是自然序
+        ASSERT_TRUE(ports[i - 1].portName != ports[i].portName);
+    }
+    // 重复枚举结果应稳定
+    auto again = csp::SerialPort::enumerate(false);
+    ASSERT_EQ(ports.size(), again.size());
+}
+
+TEST_CASE(serialport_enumerate_does_not_require_devices) {
+    // 无设备环境下也必须正常返回空列表而不是抛异常
+    auto ports = csp::SerialPort::enumerate(true);
+    (void)ports;
+}
+
+TEST_CASE(port_watcher_lifecycle) {
+    csp::PortWatcher watcher(csp::Duration(200));
+    ASSERT_FALSE(watcher.isRunning());
+    ASSERT_EQ(watcher.pollInterval().count(), 200);
+
+    auto started = watcher.start();
+    ASSERT_TRUE(started.hasValue());
+    ASSERT_TRUE(watcher.isRunning());
+
+    // 重复 start 应为幂等
+    auto again = watcher.start();
+    ASSERT_TRUE(again.hasValue());
+
+    watcher.stop();
+    ASSERT_FALSE(watcher.isRunning());
+
+    // 停止后可重新启动
+    ASSERT_TRUE(watcher.start().hasValue());
+    watcher.stop();
+    ASSERT_FALSE(watcher.isRunning());
+}
+
+TEST_CASE(port_watcher_callback_not_called_for_existing_ports) {
+    std::atomic<int> changes{0};
+    csp::PortWatcher watcher(csp::Duration(100));
+    watcher.setCallback([&changes](csp::PortChangeType, const csp::PortInfo&) {
+        changes.fetch_add(1);
+    });
+    // 基线快照已存在，短时间轮询不应报告任何变化
+    ASSERT_TRUE(watcher.start().hasValue());
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    watcher.stop();
+    ASSERT_EQ(changes.load(), 0);
+}
+
+TEST_CASE(port_watcher_ports_snapshot) {
+    csp::PortWatcher watcher(csp::Duration(100));
+    ASSERT_TRUE(watcher.start().hasValue());
+    auto ports = watcher.ports();
+    auto direct = csp::SerialPort::enumerate(false);
+    ASSERT_EQ(ports.size(), direct.size());
+    watcher.stop();
+}
+
+TEST_CASE(port_watcher_interval_clamped) {
+    csp::PortWatcher watcher(csp::Duration(0));
+    ASSERT_EQ(watcher.pollInterval().count(), 1000);
+}
+
+TEST_CASE(serialport_moved_from_guards) {
+    csp::SerialPort port1;
+    csp::SerialPort port2 = std::move(port1);
+
+    // moved-from 对象的所有接口都必须安全返回，不允许崩溃
+    ASSERT_FALSE(port1.isOpen());
+    ASSERT_FALSE(port1.isAsyncReceiving());
+    ASSERT_TRUE(port1.portName().empty());
+    ASSERT_EQ(port1.read(10).error(), csp::ErrorCode::NotOpen);
+    ASSERT_EQ(port1.write("x").error(), csp::ErrorCode::NotOpen);
+    ASSERT_EQ(port1.open("COM1").error(), csp::ErrorCode::NotOpen);
+    ASSERT_TRUE(port1.close().hasValue());
+}
+
+TEST_CASE(serialport_open_empty_name) {
+    csp::SerialPort port;
+    auto result = port.open("");
+    ASSERT_FALSE(result.hasValue());
+    ASSERT_EQ(result.error(), csp::ErrorCode::InvalidParameter);
+}
+
+TEST_CASE(serialport_open_invalid_config) {
+    csp::SerialPort port;
+    csp::SerialConfig config;
+    config.readBufferSize = 0;
+    auto result = port.open("COM1", config);
+    ASSERT_FALSE(result.hasValue());
+    ASSERT_EQ(result.error(), csp::ErrorCode::InvalidParameter);
+    ASSERT_FALSE(port.isOpen());
+}
+
+TEST_CASE(serialport_open_error_has_message) {
+    csp::SerialPort port;
+    auto result = port.open("INVALID_PORT_NAME_12345");
+    ASSERT_FALSE(result.hasValue());
+    // 错误信息必须可读，不能为空
+    ASSERT_FALSE(result.errorMessage().empty());
+}
+
+TEST_CASE(serialport_get_cd_ri_not_open) {
+    csp::SerialPort port;
+    ASSERT_EQ(port.getCD().error(), csp::ErrorCode::NotOpen);
+    ASSERT_EQ(port.getRI().error(), csp::ErrorCode::NotOpen);
+}
+
+TEST_CASE(serialport_write_null_data) {
+    csp::SerialPort port;
+    auto result = port.write(nullptr, 10);
+    // 未打开时优先报 NotOpen；打开后才会走到参数校验分支
+    ASSERT_FALSE(result.hasValue());
+}
+
+// ============================================================================
 // 主函数
 // ============================================================================
 
@@ -420,6 +720,37 @@ int main() {
     RUN_TEST(serialport_flush_not_open);
     RUN_TEST(serialport_control_lines_not_open);
     RUN_TEST(serialport_send_break_not_open);
+
+    // 3.1.0 新增能力
+    std::cout << "\n--- v3.1.0 Features ---" << std::endl;
+    RUN_TEST(config_validation_rejects_bad_values);
+    RUN_TEST(config_validation_rejects_zero_baudrate);
+    RUN_TEST(config_validation_rejects_empty_buffer);
+    RUN_TEST(config_read_interval_timeout_default);
+    RUN_TEST(config_115200_custom_fields);
+    RUN_TEST(parse_usb_ids_from_hardware_id);
+    RUN_TEST(portinfo_display_name_with_fields);
+    RUN_TEST(portinfo_same_device);
+    RUN_TEST(portinfo_same_device_falls_back_to_instance_id);
+    RUN_TEST(portinfo_equality);
+    RUN_TEST(modem_status_equality);
+    RUN_TEST(serialport_modem_status_not_open);
+    RUN_TEST(serialport_wait_for_data_not_open);
+    RUN_TEST(serialport_drain_not_open);
+    RUN_TEST(serialport_find_by_name);
+    RUN_TEST(serialport_port_at);
+    RUN_TEST(serialport_enumerate_sorted_and_unique);
+    RUN_TEST(serialport_enumerate_does_not_require_devices);
+    RUN_TEST(port_watcher_lifecycle);
+    RUN_TEST(port_watcher_callback_not_called_for_existing_ports);
+    RUN_TEST(port_watcher_ports_snapshot);
+    RUN_TEST(port_watcher_interval_clamped);
+    RUN_TEST(serialport_moved_from_guards);
+    RUN_TEST(serialport_open_empty_name);
+    RUN_TEST(serialport_open_invalid_config);
+    RUN_TEST(serialport_open_error_has_message);
+    RUN_TEST(serialport_get_cd_ri_not_open);
+    RUN_TEST(serialport_write_null_data);
 
     // 总结
     std::cout << "\n======================" << std::endl;

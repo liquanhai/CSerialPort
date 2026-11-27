@@ -223,9 +223,12 @@ int main(int argc, char* argv[]) {
     std::cout << "  发送字节数: " << stats.getBytesSent() << std::endl;
     std::cout << "  接收字节数: " << stats.getBytesReceived() << std::endl;
 
-    // 关闭串口
-    port.close();
-    std::cout << "串口已关闭" << std::endl;
+    // 关闭串口：close() 会先停止接收线程，再从回调中安全退出
+    if (auto closed = port.close(); !closed) {
+        std::cerr << "关闭串口失败: " << closed.errorMessage() << std::endl;
+    } else {
+        std::cout << "串口已关闭" << std::endl;
+    }
 
     return 0;
 }
